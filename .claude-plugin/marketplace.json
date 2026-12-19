@@ -1,0 +1,16 @@
+{
+  "name": "claude-signal",
+  "owner": {
+    "name": "Jurrie"
+  },
+  "metadata": {
+    "description": "Signal for Claude Code: mirror a session to your phone."
+  },
+  "plugins": [
+    {
+      "name": "signal",
+      "source": "./",
+      "description": "Mirror a Claude Code session to your phone over Signal."
+    }
+  ]
+}

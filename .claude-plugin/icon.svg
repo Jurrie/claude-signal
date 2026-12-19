@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Robot crab, flat style. Drawn by Claude for the claude-signal plugin. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="shell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#90A4AE"/>
+      <stop offset="1" stop-color="#455A64"/>
+    </linearGradient>
+    <linearGradient id="claw" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#E53935"/>
+      <stop offset="1" stop-color="#8E1B1B"/>
+    </linearGradient>
+    <radialGradient id="eye" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#E0F7FA"/>
+      <stop offset="0.35" stop-color="#00E5FF"/>
+      <stop offset="1" stop-color="#006064"/>
+    </radialGradient>
+    <linearGradient id="lcd" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0F2414"/>
+      <stop offset="1" stop-color="#061009"/>
+    </linearGradient>
+  </defs>
+  <!-- scaled to keep the claws inside the circle Signal crops avatars to -->
+  <g transform="translate(256 256) scale(0.86) translate(-256 -264)">
+
+  <!-- legs: three per side, each with a knee joint -->
+  <g fill="none" stroke="#37474F" stroke-width="16" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="168,318 110,326 84,382"/>
+    <polyline points="172,346 122,370 108,424"/>
+    <polyline points="186,370 148,404 144,450"/>
+    <polyline points="344,318 402,326 428,382"/>
+    <polyline points="340,346 390,370 404,424"/>
+    <polyline points="326,370 364,404 368,450"/>
+  </g>
+  <g fill="#263238">
+    <circle cx="110" cy="326" r="11"/><circle cx="122" cy="370" r="11"/><circle cx="148" cy="404" r="11"/>
+    <circle cx="402" cy="326" r="11"/><circle cx="390" cy="370" r="11"/><circle cx="364" cy="404" r="11"/>
+  </g>
+
+  <!-- arms -->
+  <g fill="none" stroke="#37474F" stroke-width="20" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="176,268 118,236 104,188"/>
+    <polyline points="336,268 394,236 408,188"/>
+  </g>
+  <circle cx="118" cy="236" r="13" fill="#263238"/>
+  <circle cx="394" cy="236" r="13" fill="#263238"/>
+
+  <!-- claws: a fixed jaw and a hinged jaw, opening upwards, with teeth on the inside -->
+  <g fill="url(#claw)" stroke="#4A0E0E" stroke-width="6" stroke-linejoin="round">
+    <path d="M104,200 C64,194 42,160 48,116 C52,90 70,72 90,66 L94,84 L84,92 L90,106 L82,116 L90,130 L86,142 C92,150 100,154 108,154 Z"/>
+    <path d="M104,200 C136,190 152,162 146,126 C142,104 128,90 112,84 L110,100 L120,106 L112,118 L120,128 L110,138 C110,146 106,152 100,156 Z"/>
+    <path d="M408,200 C448,194 470,160 464,116 C460,90 442,72 422,66 L418,84 L428,92 L422,106 L430,116 L422,130 L426,142 C420,150 412,154 404,154 Z"/>
+    <path d="M408,200 C376,190 360,162 366,126 C370,104 384,90 400,84 L402,100 L392,106 L400,118 L392,128 L402,138 C402,146 406,152 412,156 Z"/>
+  </g>
+  <!-- steel cuffs where the claws meet the arms -->
+  <g fill="#546E7A" stroke="#263238" stroke-width="5">
+    <rect x="88" y="186" width="32" height="20" rx="5"/>
+    <rect x="392" y="186" width="32" height="20" rx="5"/>
+  </g>
+
+  <!-- eye stalks -->
+  <g stroke="#37474F" stroke-width="14" stroke-linecap="round">
+    <line x1="214" y1="232" x2="204" y2="164"/>
+    <line x1="298" y1="232" x2="308" y2="164"/>
+  </g>
+
+  <!-- shell, with a row of studs along the top edge -->
+  <g fill="#37474F">
+    <path d="M186,236 L194,212 L208,232 Z"/>
+    <path d="M230,226 L240,202 L252,224 Z"/>
+    <path d="M260,224 L272,202 L282,226 Z"/>
+    <path d="M304,232 L318,212 L326,236 Z"/>
+  </g>
+  <path d="M256,224 C340,224 394,262 394,312 C394,362 334,394 256,394 C178,394 118,362 118,312 C118,262 172,224 256,224 Z"
+        fill="url(#shell)" stroke="#263238" stroke-width="8"/>
+  <!-- armour seams -->
+  <g fill="none" stroke="#37474F" stroke-width="4" opacity="0.7">
+    <path d="M140,300 C180,276 332,276 372,300"/>
+    <path d="M150,352 C190,372 322,372 362,352"/>
+  </g>
+  <!-- rivets -->
+  <g fill="#263238">
+    <circle cx="150" cy="320" r="6"/><circle cx="362" cy="320" r="6"/>
+    <circle cx="190" cy="254" r="5"/><circle cx="322" cy="254" r="5"/>
+  </g>
+
+  <!-- LCD panel with a level meter -->
+  <rect x="184" y="292" width="144" height="52" rx="8" fill="url(#lcd)" stroke="#1C2529" stroke-width="6"/>
+  <g fill="#76FF03">
+    <rect x="198" y="324" width="12" height="10"/>
+    <rect x="216" y="314" width="12" height="20"/>
+    <rect x="234" y="306" width="12" height="28"/>
+    <rect x="252" y="318" width="12" height="16"/>
+    <rect x="270" y="302" width="12" height="32"/>
+    <rect x="288" y="312" width="12" height="22"/>
+  </g>
+  <rect x="306" y="320" width="12" height="14" fill="#FFC400"/>
+  <!-- indicator lights -->
+  <g stroke="#1C2529" stroke-width="3">
+    <circle cx="232" cy="364" r="8" fill="#00E676"/>
+    <circle cx="256" cy="364" r="8" fill="#FFC400"/>
+    <circle cx="280" cy="364" r="8" fill="#FF1744"/>
+  </g>
+  <g fill="#FFFFFF" opacity="0.8">
+    <circle cx="229" cy="361" r="2.5"/><circle cx="253" cy="361" r="2.5"/><circle cx="277" cy="361" r="2.5"/>
+  </g>
+
+  <!-- eyes: glowing lenses in steel housings, with level visor plates: calm, not angry -->
+  <g stroke="#263238" stroke-width="7">
+    <circle cx="202" cy="148" r="30" fill="#546E7A"/>
+    <circle cx="310" cy="148" r="30" fill="#546E7A"/>
+  </g>
+  <circle cx="204" cy="152" r="17" fill="url(#eye)"/>
+  <circle cx="308" cy="152" r="17" fill="url(#eye)"/>
+  <g fill="#37474F" stroke="#263238" stroke-width="5" stroke-linejoin="round">
+    <path d="M170,124 L234,124 L232,136 L172,136 Z"/>
+    <path d="M278,124 L342,124 L340,136 L280,136 Z"/>
+  </g>
+  </g>
+</svg>

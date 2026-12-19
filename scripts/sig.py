@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Signal bridge for Claude Code. One signal-cli daemon owns the bot account; every Claude Code
+session gets its own Signal group (keyed on $CLAUDE_CODE_SESSION_ID) and talks only in it.
+Personal settings live in ~/.config/claude-signal/config.json (see the README).
+
+  sig.py start [NAME]          start the daemon; create this session's group if it has none
+  sig.py stop                  mark this session's group finished (✅ in its name); daemon keeps running
+  sig.py poll [--multi]        send a poll: question on the first stdin line, one option per
+                               further line; single choice unless --multi
+  sig.py rename NAME           rename this session's group (max 30 chars)
+  sig.py list                  list all session groups: live or finished
+  sig.py table [WIDTH]         turn a markdown or tab-separated table (stdin) into text for
+                               `send`: an ASCII table in a code block if it fits WIDTH
+                               (default 36) columns, else one block per row
+  sig.py render-diff [FILE]    render a unified diff (FILE or stdin) as coloured PNG pages for
+                               the phone; prints their paths, send them with `send -a`
+  sig.py shutdown              stop the daemon (all sessions)
+  sig.py send [--plain] [-a FILE ...]
+                               send a message (text read from stdin) to this session's group;
+                               **bold** *italic* ~~strike~~ `mono` ||spoiler|| become Signal
+                               styles unless --plain
+  sig.py send --status ...     same, and make it this session's status message
+  sig.py send --mention ...    same, with an @mention of the user in front (notifies even when
+                               the group is muted)
+  sig.py send --preview ...    same, with a link preview card for the first URL in the text
+                               (fetched here; sent without one if the page gives nothing)
+  sig.py send --pin ...        same, and pin it (replacing this session's previous pin)
+  sig.py unpin                 unpin this session's pinned message
+  sig.py status [--plain]      edit the status message to the text on stdin (a new one after
+                               10 edits or 23 hours, Signal's limit)
+  sig.py typing                show the typing indicator in this session's group (lasts ~15s)
+  sig.py wait [SECONDS]        block until the user writes in this session's group; print it,
+                               then switch typing on
+"""
+import contextlib, datetime, fcntl, glob, hashlib, json, os, re, socket, subprocess, sys, time, urllib.parse
+
+CONFIG = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                      "claude-signal", "config.json")
+SETUP_HELP = f"""claude-signal is not set up yet. Create {CONFIG} with:
+  {{
+    "signal_cli": "/path/to/signal-cli",
+    "user_uuid": "<your own Signal account's UUID>",
+    "user_name": "<how to address you, e.g. your first name>"
+  }}
+See the README for how to link the bot account and find your UUID."""
+
+
+def load_config():
+    try:
+        with open(CONFIG) as fh:
+            cfg = json.load(fh)
+        return cfg["signal_cli"], cfg["user_uuid"], cfg.get("user_name") or "you"
+    except (FileNotFoundError, KeyError, json.JSONDecodeError):
+        return None, None, None
+
+
+SIGNAL_CLI, RECIPIENT, USER_NAME = load_config()   # RECIPIENT: texts from anyone else are ignored
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+SOCK = os.path.join(RUNTIME, "claude-signal.sock")
+LOG = os.path.join(RUNTIME, "claude-signal.log")
+SPOOL = os.path.join(RUNTIME, "claude-signal-spool")          # one subdir per group, one file per message
+AVATAR = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),
+                      ".claude-plugin", "icon.png")   # group icon: the plugin icon, a robot crab
+ATTACHMENTS = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")),
+                           "signal-cli", "attachments")  # where signal-cli saves incoming files
+STATE = os.path.expanduser("~/.local/state/claude-signal/sessions.json")  # session id -> group
+
+
+# ---------- daemon ----------
+
+def connect():
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(SOCK)
+    return s, s.makefile("r", encoding="utf-8")
+
+
+def running():
+    try:
+        connect()[0].close(); return True
+    except OSError:
+        return False
+
+
+def start_daemon():
+    if running():
+        return
+    if os.path.exists(SOCK):
+        os.unlink(SOCK)
+    subprocess.Popen([SIGNAL_CLI, "daemon", "--socket", SOCK, "--receive-mode", "manual"],
+                     cwd=os.path.dirname(SIGNAL_CLI), stdin=subprocess.DEVNULL,
+                     stdout=open(LOG, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+    for _ in range(60):
+        if running():
+            return
+        time.sleep(0.5)
+    sys.exit(f"signal-cli daemon did not come up, see {LOG}")
+
+
+def call(method, params, f=None, s=None):
+    own = s is None
+    if own:
+        start_daemon(); s, f = connect()
+    rid = str(time.time_ns())
+    s.sendall((json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n").encode())
+    for line in f:
+        msg = json.loads(line)
+        if msg.get("id") == rid:
+            if own: s.close()
+            if "error" in msg:
+                sys.exit(f"{method} failed: {msg['error']}")
+            return msg.get("result")
+
+
+# ---------- sessions ----------
+
+def session_id():
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if not sid:
+        sys.exit("CLAUDE_CODE_SESSION_ID is not set; cannot tell which session's group to use")
+    return sid
+
+
+def load_state():
+    try:
+        with open(STATE) as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        return {}
+
+
+def save_state(state):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + f".{os.getpid()}"
+    with open(tmp, "w") as fh:
+        json.dump(state, fh, indent=1)
+    os.replace(tmp, STATE)
+
+
+@contextlib.contextmanager
+def locked(path):
+    """An exclusive lock shared by every sig.py process (sessions, hooks, listeners)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def state_txn():
+    """Read-modify-write of the session state under the lock; saved when the block ends."""
+    with locked(STATE):
+        state = load_state()
+        yield state
+        save_state(state)
+
+
+def my_group():
+    entry = load_state().get(session_id())
+    if not entry or not entry.get("active"):
+        sys.exit("this session has no active Signal group; run `sig.py start` first")
+    return entry["group"]
+
+
+def spool_dir(group):
+    return os.path.join(SPOOL, hashlib.sha256(group.encode()).hexdigest()[:16])
+
+
+def change_group(params, what):
+    """A change to the group itself (name, members, admins), best effort: if the user demoted the
+    bot or limited the group settings to admins, say what was refused and go on."""
+    try:
+        call("updateGroup", params)
+        return True
+    except SystemExit as e:
+        print(f"could not {what}: {e}. The bot may no longer be admin, or the group settings only "
+              "let admins do this", file=sys.stderr)
+        return False
+
+
+def group_info(group):
+    found = call("listGroups", {"groupId": group}) or []
+    return found[0] if isinstance(found, list) and found else found if isinstance(found, dict) else {}
+
+
+def bot_in_group(group):
+    """Whether the bot itself is still a member (the user can remove it)."""
+    return bool(group_info(group).get("isMember"))
+
+
+def catch_up(seconds=4):
+    """Receive what the server holds for a few seconds, so group changes made while no listener
+    ran (the user adding the bot back) are known here. User messages are spooled as usual."""
+    s, f = connect()
+    s.settimeout(seconds)
+    call("subscribeReceive", {}, f, s)
+    end = time.time() + seconds
+    try:
+        for line in f:
+            msg = json.loads(line)
+            if msg.get("method") == "receive":
+                p = msg.get("params", {})
+                env = p.get("envelope") or p.get("result", {}).get("envelope") or {}
+                spool(env, {e["group"] for e in load_state().values() if e.get("active")})
+            if time.time() > end:
+                break
+    except (socket.timeout, TimeoutError):
+        pass
+    s.close()
+
+
+def membership(group):
+    """The user's place in a group: "member", "pending" (invited, not yet accepted) or None."""
+    info = group_info(group)
+    for key, state in (("members", "member"), ("pendingMembers", "pending")):
+        if any(m.get("uuid") == RECIPIENT for m in info.get(key) or []):
+            return state
+    return None
+
+
+def start(name):
+    start_daemon()
+    sid = session_id()
+    entry = load_state().get(sid)
+    removed = None
+    if entry:
+        catch_up()          # group changes made while nobody listened: removed, or added back
+        if not bot_in_group(entry["group"]):
+            removed = entry["name"]
+    with state_txn() as state:
+        entry = state.get(sid)
+        if entry and removed:                       # the bot can't get back in: start a new group
+            print(f"the user removed the bot from the old group \"{removed}\": starting a new one")
+            name = name or removed.removeprefix(DONE)
+            entry.update(active=False, removed=True)
+            state[f"{sid} (removed {datetime.datetime.now():%Y%m%d-%H%M%S})"] = entry
+            entry = None
+        if entry:
+            if not entry.get("active"):
+                change_group({"groupId": entry["group"], "name": entry["name"]}, "remove the ✅ from the name")
+            entry["active"] = True
+            entry.pop("ended", None)
+            print(f"existing group: {entry['name']}\nuser: {USER_NAME}")
+            if membership(entry["group"]) is None:      # they left the group: add them again
+                if change_group({"groupId": entry["group"], "member": [RECIPIENT]}, "add the user again"):
+                    change_group({"groupId": entry["group"], "admin": [RECIPIENT]}, "make the user admin again")
+                print({"member": "added the user to the group again",
+                       "pending": "invited the user to the group again: they must accept it on the phone",
+                       None: "could not add the user to the group again"}[membership(entry["group"])])
+            return
+        name = (name or f"Claude · {os.path.basename(os.getcwd())} · {datetime.datetime.now():%d %b %H:%M}")[:30]
+        res = call("updateGroup", {"name": name, "member": [RECIPIENT], "admin": [RECIPIENT], "avatar": AVATAR,
+                                   "description": f"Claude Code session {sid}\n{os.getcwd()}"})
+        state[sid] = {"group": res["groupId"], "name": name, "cwd": os.getcwd(),
+                      "created": datetime.datetime.now().isoformat(timespec="seconds"), "active": True}
+    print(f"new group: {name}\nuser: {USER_NAME}")
+
+
+DONE = "✅ "   # name prefix of a finished session's group (live names are at most 30 chars, so it fits in 32)
+
+
+def finish(sid, note=None):
+    """Mark a session's group finished: ✅ in its name, inactive here. The bot stays a member,
+    so resuming the session can take the group up again."""
+    with state_txn() as state:
+        entry = state.get(sid)
+        if not entry or not entry.get("active"):
+            return False
+        try:                # best effort: if the user removed the bot, it can't send or rename
+            if note and running():
+                record_sent(entry["group"], call("send", {"groupId": entry["group"], "message": note}), note)
+            change_group({"groupId": entry["group"], "name": DONE + entry["name"]}, "put ✅ in the name")
+        except SystemExit as e:
+            print(f"group not marked finished on the phone: {e}", file=sys.stderr)
+        entry["active"] = False
+        entry["ended"] = datetime.datetime.now().isoformat(timespec="seconds")
+    return True
+
+
+def stop():
+    finish(session_id())
+
+
+def rename(name):
+    """Give this session's group a new name (the base name: ✅ is added on finish)."""
+    name = name.strip()[:30]
+    if not name:
+        sys.exit("usage: sig.py rename NEW NAME")
+    with state_txn() as state:
+        entry = state.get(session_id())
+        if not entry or not entry.get("active"):
+            sys.exit("this session has no active Signal group")
+        if not change_group({"groupId": entry["group"], "name": name}, f"rename the group to {name!r}"):
+            return
+        entry["name"] = name
+    print(f"renamed to: {name}")
+
+
+def list_groups():
+    state = load_state()
+    if not state:
+        print("no session groups")
+        return
+    for sid, e in sorted(state.items(), key=lambda kv: kv[1].get("created", "")):
+        status = "live" if e.get("active") else "bot removed" if e.get("removed") else f"finished {e.get('ended', '')}".strip()
+        here = "  ← this session" if sid == os.environ.get("CLAUDE_CODE_SESSION_ID") else ""
+        print(f"{e.get('created', '?'):19}  {status:28}  {e['name']}  ({e.get('cwd', '?')}){here}")
+
+
+def hook_permission():
+    """PermissionRequest hook: tell the phone that the terminal is waiting for an approval.
+    Notify only: prints nothing and returns no decision, so the normal terminal prompt follows."""
+    try:
+        data = json.load(sys.stdin)
+        sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        entry = load_state().get(sid)
+        if not entry or not entry.get("active") or not running():
+            return
+        tool, inp = data.get("tool_name") or "a tool", data.get("tool_input") or {}
+        detail = (inp.get("command") or inp.get("file_path") or inp.get("url") or inp.get("pattern")
+                  or inp.get("description") or "") if isinstance(inp, dict) else ""
+        detail = short(str(detail), 300)
+        text = f"🔐 Waiting for your approval in the terminal: {tool}" + (f"\n`{detail}`" if detail else "")
+        plain, styles, mentions = with_mention(*from_markdown(text))
+        s, f = connect()
+        s.settimeout(10)
+        params = {"groupId": entry["group"], "message": plain, "mention": mentions}
+        if styles:
+            params["textStyle"] = styles
+        record_sent(entry["group"], call("send", params, f, s), plain)
+        s.close()
+    except BaseException:
+        pass
+
+
+def hook_end():
+    """SessionEnd hook: the terminal session is over, so mark its group finished. Claude Code
+    gives SessionEnd hooks about 1.5 seconds, so the Signal calls run in a detached process."""
+    try:
+        data = json.load(sys.stdin)
+        sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        entry = load_state().get(sid)
+        if entry and entry.get("active") and running():
+            subprocess.Popen([sys.executable, os.path.realpath(__file__), "finish-session", sid],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except BaseException:
+        pass
+
+
+# ---------- text styles (Signal's bold/italic/… ↔ a markdown subset) ----------
+
+MARKUP = [  # (pattern, Signal style), tried left to right; the content is group 1
+    (r"```\n?(.+?)\n?```", "MONOSPACE"),
+    (r"`([^`\n]+)`", "MONOSPACE"),
+    (r"\*\*(\S(?:.*?\S)?)\*\*", "BOLD"),
+    (r"~~(\S(?:.*?\S)?)~~", "STRIKETHROUGH"),
+    (r"\|\|(\S(?:.*?\S)?)\|\|", "SPOILER"),
+    (r"(?<![\w*])\*(\S(?:[^*\n]*?\S)?)\*(?![\w*])", "ITALIC"),
+]
+MARK = {"BOLD": "**", "ITALIC": "*", "STRIKETHROUGH": "~~", "SPOILER": "||", "MONOSPACE": "`"}
+
+
+def u16(s):
+    return len(s.encode("utf-16-le")) // 2
+
+
+def from_markdown(text):
+    """Strip the markdown subset from text; return (plain text, signal-cli textStyle list).
+    Styles don't nest: whatever is inside a marked span is kept as is."""
+    combined = re.compile("|".join(f"(?:{p})" for p, _ in MARKUP), re.S)
+    out, styles, pos = [], [], 0
+    for m in combined.finditer(text):
+        i = next(k for k in range(len(MARKUP)) if m.group(k + 1) is not None)
+        out.append(text[pos:m.start()])
+        start = u16("".join(out))
+        inner = m.group(i + 1)
+        out.append(inner)
+        styles.append(f"{start}:{u16(inner)}:{MARKUP[i][1]}")
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out), styles
+
+
+def to_markdown(text, styles):
+    """Show the styles of an incoming message as markdown (offsets are UTF-16 code units)."""
+    if not styles:
+        return text
+    idx, n = {0: 0}, 0          # UTF-16 offset -> Python index
+    for k, ch in enumerate(text):
+        n += 2 if ord(ch) > 0xFFFF else 1
+        idx[n] = k + 1
+    inserts = []
+    for s in styles:
+        a, b = idx.get(s.get("start", 0)), idx.get(s.get("start", 0) + s.get("length", 0))
+        mark = MARK.get(s.get("style"))
+        if a is None or b is None or not mark:
+            continue
+        inserts += [(b, 0, mark), (a, 1, mark)]
+    for pos, _, mark in sorted(inserts, reverse=True):
+        text = text[:pos] + mark + text[pos:]
+    return text
+
+
+# ---------- receiving ----------
+
+def sent_log(group):
+    return os.path.join(spool_dir(group), "sent.jsonl")
+
+
+def record_sent(group, result, text):
+    """Remember what was sent at which timestamp, so reactions and quotes can name the message."""
+    ts = (result or {}).get("timestamp")
+    if not ts:
+        return
+    os.makedirs(spool_dir(group), exist_ok=True)
+    with open(sent_log(group), "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ts": ts, "text": text}) + "\n")
+
+
+def sent_text(group, ts):
+    found = None
+    try:
+        with open(sent_log(group), encoding="utf-8") as fh:
+            for line in fh:
+                e = json.loads(line)
+                if e["ts"] == ts:
+                    found = e["text"]
+    except FileNotFoundError:
+        pass
+    return found
+
+
+def short(text, n=80):
+    text = " ".join(text.split())
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def poll_line(gid, key, data):
+    """Describe a poll event; votes are matched to the options of the poll we sent."""
+    if isinstance(data, dict):
+        ts = data.get("targetSentTimestamp") or data.get("pollTimestamp") or data.get("timestamp")
+        poll = sent_poll(gid, ts)
+        idx = data.get("optionIndexes") or data.get("options") or data.get("votes")
+        if poll and isinstance(idx, list) and all(isinstance(i, int) for i in idx):
+            chosen = [poll["options"][i] for i in idx if 0 <= i < len(poll["options"])]
+            return f'[poll vote on "{short(poll["question"])}": ' + (", ".join(chosen) or "no option (vote withdrawn)") + "]"
+    return f"[{key}: {json.dumps(data, ensure_ascii=False)}]"
+
+
+def received_text(group, ts):
+    try:
+        with open(os.path.join(spool_dir(group), "received.jsonl"), encoding="utf-8") as fh:
+            for line in fh:
+                e = json.loads(line)
+                if e["ts"] == ts:
+                    return e["text"]
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def pin_line(gid, key, data):
+    """Describe the user pinning or unpinning a message (exact format learned from a real event)."""
+    if isinstance(data, dict):
+        ts = data.get("targetSentTimestamp") or data.get("targetTimestamp") or data.get("timestamp")
+        author = data.get("targetAuthorUuid") or data.get("targetAuthor")
+        verb = "unpinned" if "unpin" in key.lower() else "pinned"
+        if ts:
+            if author == RECIPIENT:
+                own = received_text(gid, ts)
+                return f'[{verb} their own message "{short(own)}"]' if own else f"[{verb} one of their own messages]"
+            target = sent_text(gid, ts)
+            return f'[{verb} your message "{short(target)}"]' if target else f"[{verb} an older message]"
+    return f"[{key}: {json.dumps(data, ensure_ascii=False)}]"
+
+
+def sent_poll(group, ts):
+    try:
+        with open(sent_log(group), encoding="utf-8") as fh:
+            for line in fh:
+                e = json.loads(line)
+                if e["ts"] == ts and "poll" in e:
+                    return e["poll"]
+    except FileNotFoundError:
+        pass
+    return None
+
+
+def poll(lines, multi):
+    """Send a poll: first line is the question, every further line an option."""
+    lines = [l.strip() for l in lines if l.strip()]
+    if len(lines) < 3:
+        sys.exit("give a question and at least two options, one per line")
+    group, q, opts = my_group(), lines[0], lines[1:]
+    res = call("sendPollCreate", {"groupId": group, "question": q, "option": opts, "noMulti": not multi})
+    ts = (res or {}).get("timestamp")
+    if ts:
+        os.makedirs(spool_dir(group), exist_ok=True)
+        with open(sent_log(group), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": ts, "text": "📊 " + q, "poll": {"question": q, "options": opts}}) + "\n")
+    print("poll sent")
+
+
+def spool(env, groups):
+    """Store a user message (text and attachment paths) for whichever active session's group it
+    was written in; return that group."""
+    dm = env.get("dataMessage") or {}
+    gid = (dm.get("groupInfo") or {}).get("groupId")
+    lines = []
+    q = dm.get("quote")
+    if q:
+        own = q.get("authorUuid") == RECIPIENT
+        qtext = q.get("text") or (None if own else sent_text(gid, q.get("id")))
+        whose = "their own message" if own else "your message"
+        lines.append(f'[replying to {whose} "{short(qtext)}"]' if qtext else f"[replying to {whose} (no text)]")
+    if dm.get("message"):
+        lines.append(to_markdown(dm["message"], dm.get("textStyles")))
+    for a in dm.get("attachments") or []:
+        path = os.path.join(ATTACHMENTS, a["id"]) if a.get("id") else None
+        desc = ", ".join(x for x in (a.get("contentType"), a.get("filename")) if x)
+        if path and os.path.exists(path):
+            lines.append(f"[attachment: {path} ({desc})]")
+        else:
+            lines.append(f"[attachment not downloaded ({desc})]")
+    for k in sorted(dm):
+        if "poll" in k.lower() and dm[k]:
+            lines.append(poll_line(gid, k, dm[k]))
+        elif re.fullmatch(r"(un)?pin\w*", k, re.I) and dm[k]:   # not groupInfo (grou-pIn-fo)
+            lines.append(pin_line(gid, k, dm[k]))
+    r = dm.get("reaction")
+    if r and gid in groups:
+        target = sent_text(gid, r.get("targetSentTimestamp"))
+        if r.get("targetAuthorUuid") != RECIPIENT and target is not None:
+            what = f'your message "{short(target)}"'
+        else:
+            what = "one of your own messages" if r.get("targetAuthorUuid") == RECIPIENT else "an older message"
+        verb = "removed reaction" if r.get("isRemove") else "reaction"
+        lines.append(f"[{verb} {r.get('emoji')} to {what}]")
+    info = dm.get("groupInfo") or {}
+    if not lines and info.get("type") == "UPDATE" and env.get("sourceUuid") == RECIPIENT and gid in groups:
+        if not bot_in_group(gid):
+            lines.append("[you removed me from the group]")
+        elif membership(gid) is None:
+            lines.append("[you left the group]")
+    text = "\n".join(lines)
+    if not text or env.get("sourceUuid") != RECIPIENT or gid not in groups:
+        return None
+    os.makedirs(spool_dir(gid), exist_ok=True)
+    if dm.get("message") and env.get("timestamp"):
+        with open(os.path.join(spool_dir(gid), "received.jsonl"), "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": env["timestamp"], "text": dm["message"]}) + "\n")
+    d = spool_dir(gid)
+    base = os.path.join(d, f"{env.get('timestamp') or time.time_ns():020d}")  # duplicates share a name
+    with locked(base[:-20] + "spool"):
+        if os.path.exists(base + ".done"):     # another listener got it first and it was handled
+            return None
+        tmp = f"{base}.{os.getpid()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, base + ".txt")
+    return gid
+
+
+def take(group):
+    """Pop this group's spooled messages, oldest first; also return their timestamps. A taken
+    message stays behind as <ts>.done, so a slower listener can't spool it a second time."""
+    d = spool_dir(group)
+    texts, stamps = [], []
+    os.makedirs(d, exist_ok=True)
+    with locked(os.path.join(d, "spool")):
+        for p in sorted(glob.glob(os.path.join(d, "*.txt"))):
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    texts.append(fh.read())
+                os.replace(p, p[:-4] + ".done")
+                stamps.append(int(os.path.basename(p)[:-4]))
+            except (FileNotFoundError, ValueError):
+                pass
+        for p in glob.glob(os.path.join(d, "*.done")):     # older than two days: no echo comes now
+            with contextlib.suppress(OSError):
+                if time.time() - os.path.getmtime(p) > 2 * 86400:
+                    os.unlink(p)
+    return texts, stamps
+
+
+def wait(timeout):
+    group = my_group()
+    texts, stamps = take(group)
+    if not texts:
+        start_daemon(); s, f = connect()
+        s.settimeout(timeout)
+        call("subscribeReceive", {}, f, s)
+        try:
+            for line in f:
+                msg = json.loads(line)
+                if msg.get("method") != "receive":
+                    continue
+                p = msg.get("params", {})
+                env = p.get("envelope") or p.get("result", {}).get("envelope") or {}
+                groups = {e["group"] for e in load_state().values() if e.get("active")}
+                if spool(env, groups) == group:
+                    break
+        except (socket.timeout, TimeoutError):
+            pass
+        s.close()
+        texts, stamps = take(group)
+    if not texts:
+        print("(no message, timed out)")
+        return
+    # The messages are out of the spool now: print them before anything that could fail.
+    print("\n\n".join(texts), flush=True)
+    # "read" ticks and the typing indicator are best effort
+    for method, params in (("sendReceipt", {"recipient": RECIPIENT, "targetTimestamp": stamps, "type": "read"}),
+                           ("sendTyping", {"groupId": group})):
+        try:
+            call(method, params)
+        except SystemExit:
+            pass
+
+
+def hook_prompt():
+    """UserPromptSubmit hook: mirror what the user typed in the terminal to this session's group.
+    Silent and never failing: hook stdout would land in Claude's context, a non-zero exit could
+    block the prompt."""
+    try:
+        data = json.load(sys.stdin)
+        entry = load_state().get(data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+        prompt = (data.get("prompt") or "").strip()
+        # Claude Code also delivers its own events as prompts: a background task finishing, a
+        # subagent's report, reminders. They come wrapped in a tag (<task-notification>,
+        # <agent-message from=…>, <system-reminder>, …: hyphenated, each tag on its own line)
+        # and are not something the user typed.
+        prompt = re.sub(r"(?ms)^<([a-z]+-[a-z-]+)\b[^>\n]*>$.*?^</\1>$", "", prompt).strip()
+        if not entry or not entry.get("active") or not prompt or not running():
+            return
+        s, f = connect()
+        s.settimeout(10)
+        text = f"💻 {prompt}"
+        record_sent(entry["group"], call("send", {"groupId": entry["group"], "message": text}, f, s), text)
+        s.close()
+    except BaseException:
+        pass
+
+
+def link_preview(text):
+    """Fetch a preview (og:title / og:description / og:image) for the first URL in text.
+    Returns send() params, or {} if there's no URL or the page gives nothing usable."""
+    import html, urllib.request
+    m = re.search(r"https?://[^\s<>()\[\]]+[^\s<>()\[\].,;:!?'\"]", text)
+    if not m:
+        return {}
+    url = m.group(0)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (link preview)"})
+        with urllib.request.urlopen(req, timeout=6) as r:
+            if "html" not in r.headers.get("Content-Type", ""):
+                return {}
+            page = r.read(512 * 1024).decode(r.headers.get_content_charset() or "utf-8", "replace")
+    except Exception:
+        return {}
+
+    def meta(*names):
+        for n in names:
+            for pat in (rf'<meta[^>]+(?:property|name)=["\']{n}["\'][^>]*content=["\']([^"\']*)',
+                        rf'<meta[^>]+content=["\']([^"\']*)["\'][^>]*(?:property|name)=["\']{n}["\']'):
+                found = re.search(pat, page, re.I)
+                if found and found.group(1).strip():
+                    return html.unescape(found.group(1).strip())
+        return None
+
+    title = meta("og:title", "twitter:title")
+    if not title:
+        found = re.search(r"<title[^>]*>(.*?)</title>", page, re.I | re.S)
+        title = html.unescape(" ".join(found.group(1).split())) if found else None
+    if not title:
+        return {}
+    params = {"previewUrl": url, "previewTitle": title[:200]}
+    desc = meta("og:description", "twitter:description", "description")
+    if desc:
+        params["previewDescription"] = desc[:300]
+    img = meta("og:image", "twitter:image")
+    if img:
+        try:
+            img = urllib.parse.urljoin(url, img)
+            req = urllib.request.Request(img, headers={"User-Agent": "Mozilla/5.0 (link preview)"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                if r.headers.get("Content-Type", "").startswith("image/"):
+                    ext = r.headers["Content-Type"].split("/")[1].split(";")[0]
+                    path = os.path.join(RUNTIME, f"claude-signal-preview-{os.getpid()}.{ext}")
+                    with open(path, "wb") as fh:
+                        fh.write(r.read(5 * 1024 * 1024))
+                    params["previewImage"] = path
+        except Exception:
+            pass
+    return params
+
+
+MAX_EDITS = 10   # Signal allows a message to be edited at most 10 times, within 24 hours
+
+
+MENTION_MARK = "\ufffc"   # placeholder Signal replaces with the mentioned person's name
+
+
+def with_mention(text, styles):
+    """Put an @mention of the user in front: it notifies them even in a muted group."""
+    shift = 2   # the placeholder plus a space, in UTF-16 units
+    moved = []
+    for s in styles:
+        start, length, style = s.split(":")
+        moved.append(f"{int(start) + shift}:{length}:{style}")
+    return MENTION_MARK + " " + text, moved, [f"0:1:{RECIPIENT}"]
+
+
+def send(raw, files=(), plain=False, status=False, edit_ts=None, mention=False, preview=False):
+    """Send (or, with edit_ts, edit) a message in this session's group; return its timestamp."""
+    group = my_group()
+    text, styles = (raw, []) if plain else from_markdown(raw)
+    mentions = []
+    if mention:
+        text, styles, mentions = with_mention(text, styles)
+    params = {"groupId": group, "message": text}
+    if mentions:
+        params["mention"] = mentions
+    if styles:
+        params["textStyle"] = styles
+    if files:
+        params["attachments"] = [os.path.abspath(x) for x in files]
+    if preview and not edit_ts:
+        params.update(link_preview(text))
+    if edit_ts:
+        params["editTimestamp"] = edit_ts
+    res = call("send", params) or {}
+    ts = edit_ts or res.get("timestamp")
+    record_sent(group, {"timestamp": ts}, text)
+    if status and ts:
+        with state_txn() as state:
+            state[session_id()]["status"] = {"ts": ts, "edits": 0, "sent": time.time()}
+    if not edit_ts and "results" in res and not res["results"]:
+        print("sent, but it reached nobody: the user is no longer in the group. Tell them in the "
+              "terminal; /signal:start adds them again")
+    else:
+        print("edited" if edit_ts else "sent")
+    return ts
+
+
+def status_update(raw, plain=False):
+    """Edit this session's status message; start a new one if there is none or it can't be edited."""
+    st = load_state().get(session_id(), {}).get("status")
+    if not st or st["edits"] >= MAX_EDITS or time.time() - st["sent"] > 23 * 3600:
+        send(raw, plain=plain, status=True)
+        return
+    send(raw, plain=plain, edit_ts=st["ts"])
+    with state_txn() as state:
+        state[session_id()]["status"]["edits"] += 1
+
+
+def own_aci():
+    """The bot account's own UUID (needed to pin its own messages)."""
+    accounts = call("listAccounts", {}) or []
+    return accounts[0]["aci"] if accounts else None
+
+
+def pin(ts):
+    """Pin message ts (one of ours) in this session's group, unpinning the previous pin."""
+    group, me = my_group(), own_aci()
+    with state_txn() as state:
+        entry = state[session_id()]
+        if entry.get("pinned") and entry["pinned"] != ts:
+            try:
+                call("sendUnpinMessage", {"groupId": group, "targetAuthor": me, "targetTimestamp": entry["pinned"]})
+            except SystemExit:
+                pass   # already unpinned on the phone
+        # without pinDuration signal-cli 0.14 fails with a NullPointerException; -1 = no time limit
+        call("sendPinMessage", {"groupId": group, "targetAuthor": me, "targetTimestamp": ts, "pinDuration": -1})
+        entry["pinned"] = ts
+
+
+def unpin():
+    group, me = my_group(), own_aci()
+    with state_txn() as state:
+        entry = state.get(session_id()) or {}
+        if entry.get("pinned"):
+            call("sendUnpinMessage", {"groupId": group, "targetAuthor": me, "targetTimestamp": entry["pinned"]})
+            entry.pop("pinned")
+
+
+def main():
+    cmd, args = (sys.argv[1] if len(sys.argv) > 1 else ""), sys.argv[2:]
+    if not RECIPIENT and cmd not in ("table", "render-diff", ""):
+        if cmd.startswith("hook-"):
+            return                       # not set up: hooks do nothing, silently
+        sys.exit(SETUP_HELP)
+    if cmd == "start":
+        start(" ".join(args).strip())
+    elif cmd == "stop":
+        stop()
+    elif cmd == "shutdown":
+        subprocess.run(["pkill", "-f", f"signal-cli daemon --socket {SOCK}"])
+    elif cmd == "send":
+        ts = send(sys.stdin.read().strip(), [a for a in args if not a.startswith("-")],
+                  plain="--plain" in args, status="--status" in args, mention="--mention" in args,
+                  preview="--preview" in args)
+        if "--pin" in args and ts:
+            pin(ts)
+    elif cmd == "unpin":
+        unpin()
+    elif cmd == "status":
+        status_update(sys.stdin.read().strip(), plain="--plain" in args)
+    elif cmd == "typing":
+        call("sendTyping", {"groupId": my_group()})
+    elif cmd == "wait":
+        wait(float(args[0]) if args else 3000)
+    elif cmd == "hook-prompt":
+        hook_prompt()
+    elif cmd == "render-diff":
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        from render import render_diff
+        src = open(args[0], encoding="utf-8", errors="replace").read() if args else sys.stdin.read()
+        print("\n".join(render_diff(src, os.path.join(RUNTIME, "claude-signal-render"))))
+    elif cmd == "table":
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        from render import box_table, list_table
+        src = sys.stdin.read()
+        width = int(args[0]) if args else 36
+        box = box_table(src, width)
+        print(f"```\n{box}\n```" if box else list_table(src))
+    elif cmd == "hook-permission":
+        hook_permission()
+    elif cmd == "hook-end":
+        hook_end()
+    elif cmd == "finish-session":
+        finish(args[0], "🔚 The terminal session has ended.")
+    elif cmd == "poll":
+        poll(sys.stdin.read().splitlines(), "--multi" in args)
+    elif cmd == "rename":
+        rename(" ".join(args))
+    elif cmd == "list":
+        list_groups()
+    else:
+        sys.exit(__doc__)
+
+
+main()
