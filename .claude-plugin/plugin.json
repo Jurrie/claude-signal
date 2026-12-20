@@ -1,6 +1,6 @@
 {
   "name": "signal",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Mirror a Claude Code session to your phone over Signal: one group per session, answer from the terminal or the phone.",
   "author": {
     "name": "Jurrie"

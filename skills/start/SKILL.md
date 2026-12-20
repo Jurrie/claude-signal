@@ -21,6 +21,7 @@ and flag.
    `existing group` for a resumed session, and `user: <name>`: the user's name for the quote line.
    If it prints setup instructions instead, show them and stop: the plugin isn't configured yet.
    If it says the user removed the bot from the old group, it has made a new one: treat it as new.
+   If it says it cleaned up groups, mention that in one line: those sessions no longer exist.
 2. First message in the group:
    - `new group`: a **summary of the session so far**: what the user asked for, what was done or
      decided, where things stand. Enough to carry on from the phone alone; one line if nothing

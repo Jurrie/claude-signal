@@ -65,6 +65,8 @@ AVATAR = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__)
 ATTACHMENTS = os.path.join(os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")),
                            "signal-cli", "attachments")  # where signal-cli saves incoming files
 STATE = os.path.expanduser("~/.local/state/claude-signal/sessions.json")  # session id -> group
+PROJECTS = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"),
+                        "projects")   # Claude Code's session transcripts: <project>/<session id>.jsonl
 
 
 # ---------- daemon ----------
@@ -218,8 +220,39 @@ def membership(group):
     return None
 
 
+def session_exists(sid):
+    return bool(glob.glob(os.path.join(PROJECTS, "*", f"{sid}.jsonl")))
+
+
+def cleanup():
+    """Groups of finished sessions that Claude Code has deleted (cleanupPeriodDays) can never be
+    resumed: the bot leaves them and their records go. The user keeps the group and its history."""
+    if not os.path.isdir(PROJECTS):
+        return                       # can't tell which sessions exist: touch nothing
+    with state_txn() as state:
+        gone = [k for k, e in state.items() if not e.get("active") and not session_exists(k.split(" ")[0])]
+        names = []
+        for key in gone:
+            entry = state[key]
+            if not entry.get("removed"):             # the bot is still in it: leave
+                try:
+                    call("quitGroup", {"groupId": entry["group"], "delete": True})
+                except SystemExit:
+                    try:                             # the bot is the only admin: hand it to the user
+                        call("quitGroup", {"groupId": entry["group"], "delete": True, "admin": [RECIPIENT]})
+                    except SystemExit as e:
+                        print(f"could not leave the group {entry['name']!r}: {e}", file=sys.stderr)
+                        continue
+            del state[key]
+            names.append(entry["name"])
+    if names:
+        print(f"cleaned up {len(names)} group(s) whose Claude Code session no longer exists: "
+              + ", ".join(names))
+
+
 def start(name):
     start_daemon()
+    cleanup()
     sid = session_id()
     entry = load_state().get(sid)
     removed = None
