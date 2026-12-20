@@ -340,6 +340,25 @@ def list_groups():
         print(f"{e.get('created', '?'):19}  {status:28}  {e['name']}  ({e.get('cwd', '?')}){here}")
 
 
+def hook_stop():
+    """Stop hook: Claude may not end a turn while this session mirrors to Signal and no listener
+    runs, or phone messages would go unheard. Blocks once: when the turn already continues because
+    of this hook (stop_hook_active), it lets go, so a listener that can't start never loops."""
+    try:
+        data = json.load(sys.stdin)
+        sid = data.get("session_id") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+        entry = load_state().get(sid)
+        if data.get("stop_hook_active") or not entry or not entry.get("active") or listener_pid(sid):
+            return
+        cmd = f"python3 {os.path.realpath(__file__)} wait"
+        print(json.dumps({"decision": "block", "reason":
+            f"No Signal listener is running for this session, so phone messages go unheard. Start "
+            f"`{cmd}` with run_in_background before ending your turn. If it can't start, say so "
+            f"in the terminal and on the phone."}))
+    except BaseException:
+        pass
+
+
 def hook_permission():
     """PermissionRequest hook: tell the phone that the terminal is waiting for an approval.
     Notify only: prints nothing and returns no decision, so the normal terminal prompt follows."""
@@ -617,8 +636,46 @@ def take(group):
     return texts, stamps
 
 
+LISTENERS = os.path.join(RUNTIME, "claude-signal-listeners")   # <session id>.pid while `wait` runs
+
+
+def listener_pid(sid):
+    """The pid of this session's running `sig.py wait`, or None (also for a stale pid file)."""
+    try:
+        with open(os.path.join(LISTENERS, f"{sid}.pid")) as fh:
+            pid = int(fh.read().strip())
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            argv = fh.read().split(b"\0")
+    except (OSError, ValueError):
+        return None
+    if any(a.endswith(b"sig.py") for a in argv) and b"wait" in argv:
+        return pid
+    return None
+
+
 def wait(timeout):
     group = my_group()
+    sid = session_id()
+    other = listener_pid(sid)
+    if other and other != os.getpid():
+        print(f"a listener is already running for this session (pid {other}): not starting another")
+        return
+    os.makedirs(LISTENERS, exist_ok=True)
+    pidfile = os.path.join(LISTENERS, f"{sid}.pid")
+    with open(pidfile, "w") as fh:
+        fh.write(str(os.getpid()))
+    try:
+        listen(group, timeout)
+    finally:
+        try:
+            with open(pidfile) as fh:
+                if fh.read().strip() == str(os.getpid()):
+                    os.remove(pidfile)
+        except OSError:
+            pass
+
+
+def listen(group, timeout):
     texts, stamps = take(group)
     if not texts:
         start_daemon(); s, f = connect()
@@ -858,6 +915,8 @@ def main():
         width = int(args[0]) if args else 36
         box = box_table(src, width)
         print(f"```\n{box}\n```" if box else list_table(src))
+    elif cmd == "hook-stop":
+        hook_stop()
     elif cmd == "hook-permission":
         hook_permission()
     elif cmd == "hook-end":

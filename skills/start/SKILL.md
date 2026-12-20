@@ -37,7 +37,10 @@ session's group, prints it, marks it read, switches on the typing indicator and 
 notification. Several messages that arrived together come out separated by blank lines.
 
 - Exactly **one** `SIG wait` runs at a time; before ending a turn, make sure one is running.
+  A second one refuses to start (`a listener is already running`): that's fine, leave it.
 - `(no message, timed out)`: start it again, silently.
+- If starting it is cancelled or fails, start it again in your next step and say so on both
+  sides. A Stop hook blocks ending a turn while no listener runs.
 
 ## Reading what arrives
 

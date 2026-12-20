@@ -129,8 +129,10 @@ history stay on your phone, with only you in it; delete it there when you like.
 `scripts/sig.py` talks to one shared `signal-cli daemon` over a Unix socket. Each session's
 group is recorded in `~/.local/state/claude-signal/sessions.json`. Incoming messages are routed to
 the right session through a small spool in `$XDG_RUNTIME_DIR`, so several sessions can listen at
-once. Three hooks (`hooks/hooks.json`) handle what Claude itself can't see: your terminal input,
-approval prompts and the end of a session. In sessions without `/signal:start` they do nothing.
+once. Four hooks (`hooks/hooks.json`) handle what Claude itself can't see or might forget: your
+terminal input, approval prompts, the end of a session, and a check at the end of every turn that
+a listener for your phone messages is running. In sessions without `/signal:start` they do
+nothing.
 
 ## Privacy
 
