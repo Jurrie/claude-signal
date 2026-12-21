@@ -55,7 +55,7 @@ def load_config():
         return None, None, None
 
 
-SIGNAL_CLI, RECIPIENT, USER_NAME = load_config()   # RECIPIENT: texts from anyone else are ignored
+SIGNAL_CLI, RECIPIENT, USER_NAME = load_config()   # RECIPIENT: the user; others are labelled
 RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 SOCK = os.path.join(RUNTIME, "claude-signal.sock")
 LOG = os.path.join(RUNTIME, "claude-signal.log")
@@ -175,8 +175,13 @@ def change_group(params, what):
         call("updateGroup", params)
         return True
     except SystemExit as e:
-        print(f"could not {what}: {e}. The bot may no longer be admin, or the group settings only "
-              "let admins do this", file=sys.stderr)
+        try:
+            gone = not bot_in_group(params["groupId"])
+        except (SystemExit, KeyError):
+            gone = False
+        why = ("the bot is no longer in the group" if gone else
+               "the bot may no longer be admin, or the group settings only let admins do this")
+        print(f"could not {what}: {why}", file=sys.stderr)
         return False
 
 
@@ -273,6 +278,7 @@ def start(name):
                 change_group({"groupId": entry["group"], "name": entry["name"]}, "remove the ✅ from the name")
             entry["active"] = True
             entry.pop("ended", None)
+            entry.pop("removed", None)          # removed, then added back
             print(f"existing group: {entry['name']}\nuser: {USER_NAME}")
             if membership(entry["group"]) is None:      # they left the group: add them again
                 if change_group({"groupId": entry["group"], "member": [RECIPIENT]}, "add the user again"):
@@ -308,6 +314,15 @@ def finish(sid, note=None):
         entry["active"] = False
         entry["ended"] = datetime.datetime.now().isoformat(timespec="seconds")
     return True
+
+
+def mark_removed(sid):
+    """The bot was kicked: this session's group is finished here (no ✅, the bot can't rename it).
+    The record stays, so /signal:start can continue in it if the bot is added back."""
+    with state_txn() as state:
+        entry = state.get(sid)
+        if entry and entry.get("active"):
+            entry.update(active=False, removed=True, ended=datetime.datetime.now().isoformat(timespec="seconds"))
 
 
 def stop():
@@ -500,31 +515,60 @@ def poll_line(gid, key, data):
     return f"[{key}: {json.dumps(data, ensure_ascii=False)}]"
 
 
+def received_from(group, ts):
+    return (received_entry(group, ts) or {}).get("from")
+
+
 def received_text(group, ts):
+    return (received_entry(group, ts) or {}).get("text")
+
+
+def received_entry(group, ts):
     try:
         with open(os.path.join(spool_dir(group), "received.jsonl"), encoding="utf-8") as fh:
             for line in fh:
                 e = json.loads(line)
                 if e["ts"] == ts:
-                    return e["text"]
+                    return e
     except FileNotFoundError:
         pass
     return None
 
 
-def pin_line(gid, key, data):
-    """Describe the user pinning or unpinning a message (exact format learned from a real event)."""
+def message_ref(gid, author, ts, source, text=None):
+    """Name a message that someone quotes, reacts to or pins, as seen by the bot: 'your message "…"'
+    (the bot's), 'their own message "…"' (the sender's), "<user>'s message", 'another member's message'."""
+    if author == source:
+        who, text = "their own message", text or received_text(gid, ts)
+    elif author == RECIPIENT:
+        who, text = f"{USER_NAME}'s message", text or received_text(gid, ts)
+    else:
+        mine = sent_text(gid, ts)
+        if mine is not None or not author or author == own_aci():
+            who, text = "your message", text or mine
+        else:
+            who, text = "another member's message", text or received_text(gid, ts)
+    return f'{who} "{short(text)}"' if text else f"{who} (text unknown)"
+
+
+def pin_line(gid, key, data, source):
+    """Describe pinning or unpinning a message (exact format learned from a real event)."""
     if isinstance(data, dict):
         ts = data.get("targetSentTimestamp") or data.get("targetTimestamp") or data.get("timestamp")
         author = data.get("targetAuthorUuid") or data.get("targetAuthor")
         verb = "unpinned" if "unpin" in key.lower() else "pinned"
         if ts:
-            if author == RECIPIENT:
-                own = received_text(gid, ts)
-                return f'[{verb} their own message "{short(own)}"]' if own else f"[{verb} one of their own messages]"
-            target = sent_text(gid, ts)
-            return f'[{verb} your message "{short(target)}"]' if target else f"[{verb} an older message]"
+            return f"[{verb} {message_ref(gid, author, ts, source)}]"
     return f"[{key}: {json.dumps(data, ensure_ascii=False)}]"
+
+
+def sender_label(env, gid):
+    """'Bob (admin)' or 'Bob (member)' for someone other than the user, by the group's admin list
+    in Signal right now. The profile name is the sender's own choice: strip what could fake a label."""
+    name = re.sub(r"[\[\]()\n\r]", "", env.get("sourceName") or env.get("sourceNumber") or "")
+    name = short(name, 40) or "someone"
+    admins = {a.get("uuid") for a in group_info(gid).get("admins") or []}
+    return f"{name} ({'admin' if env.get('sourceUuid') in admins else 'member'})"
 
 
 def sent_poll(group, ts):
@@ -555,17 +599,17 @@ def poll(lines, multi):
 
 
 def spool(env, groups):
-    """Store a user message (text and attachment paths) for whichever active session's group it
-    was written in; return that group."""
+    """Store a message (text and attachment paths) for whichever active session's group it was
+    written in; return that group. Messages from others than the user come labelled and indented."""
     dm = env.get("dataMessage") or {}
     gid = (dm.get("groupInfo") or {}).get("groupId")
+    source = env.get("sourceUuid")
+    if not source or gid not in groups:
+        return None
     lines = []
     q = dm.get("quote")
     if q:
-        own = q.get("authorUuid") == RECIPIENT
-        qtext = q.get("text") or (None if own else sent_text(gid, q.get("id")))
-        whose = "their own message" if own else "your message"
-        lines.append(f'[replying to {whose} "{short(qtext)}"]' if qtext else f"[replying to {whose} (no text)]")
+        lines.append(f"[replying to {message_ref(gid, q.get('authorUuid'), q.get('id'), source, q.get('text'))}]")
     if dm.get("message"):
         lines.append(to_markdown(dm["message"], dm.get("textStyles")))
     for a in dm.get("attachments") or []:
@@ -579,29 +623,34 @@ def spool(env, groups):
         if "poll" in k.lower() and dm[k]:
             lines.append(poll_line(gid, k, dm[k]))
         elif re.fullmatch(r"(un)?pin\w*", k, re.I) and dm[k]:   # not groupInfo (grou-pIn-fo)
-            lines.append(pin_line(gid, k, dm[k]))
+            lines.append(pin_line(gid, k, dm[k], source))
     r = dm.get("reaction")
-    if r and gid in groups:
-        target = sent_text(gid, r.get("targetSentTimestamp"))
-        if r.get("targetAuthorUuid") != RECIPIENT and target is not None:
-            what = f'your message "{short(target)}"'
-        else:
-            what = "one of your own messages" if r.get("targetAuthorUuid") == RECIPIENT else "an older message"
+    if r:
         verb = "removed reaction" if r.get("isRemove") else "reaction"
+        what = message_ref(gid, r.get("targetAuthorUuid"), r.get("targetSentTimestamp"), source)
         lines.append(f"[{verb} {r.get('emoji')} to {what}]")
     info = dm.get("groupInfo") or {}
-    if not lines and info.get("type") == "UPDATE" and env.get("sourceUuid") == RECIPIENT and gid in groups:
+    if not lines and info.get("type") == "UPDATE":
+        # only an admin can remove the bot, so any removal stops; leaving only counts from the user
         if not bot_in_group(gid):
-            lines.append("[you removed me from the group]")
-        elif membership(gid) is None:
+            who = "you" if source == RECIPIENT else sender_label(env, gid).rsplit(" (", 1)[0]
+            return store(env, gid, dm, f"[{who} removed me from the group]")
+        if source == RECIPIENT and membership(gid) is None:
             lines.append("[you left the group]")
     text = "\n".join(lines)
-    if not text or env.get("sourceUuid") != RECIPIENT or gid not in groups:
+    if not text:
         return None
+    if source != RECIPIENT:
+        text = f"[{sender_label(env, gid)}]\n" + "\n".join("│ " + l for l in text.split("\n"))
+    return store(env, gid, dm, text)
+
+
+def store(env, gid, dm, text):
     os.makedirs(spool_dir(gid), exist_ok=True)
     if dm.get("message") and env.get("timestamp"):
         with open(os.path.join(spool_dir(gid), "received.jsonl"), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ts": env["timestamp"], "text": dm["message"]}) + "\n")
+            fh.write(json.dumps({"ts": env["timestamp"], "text": dm["message"],
+                                 "from": env.get("sourceUuid")}) + "\n")
     d = spool_dir(gid)
     base = os.path.join(d, f"{env.get('timestamp') or time.time_ns():020d}")  # duplicates share a name
     with locked(base[:-20] + "spool"):
@@ -700,9 +749,15 @@ def listen(group, timeout):
         return
     # The messages are out of the spool now: print them before anything that could fail.
     print("\n\n".join(texts), flush=True)
+    if any(re.search(r"(?m)^\[[^\n]* removed me from the group\]$", x) for x in texts):
+        mark_removed(session_id())
+        return                                  # no receipts or typing: the bot is out
     # "read" ticks and the typing indicator are best effort
-    for method, params in (("sendReceipt", {"recipient": RECIPIENT, "targetTimestamp": stamps, "type": "read"}),
-                           ("sendTyping", {"groupId": group})):
+    senders = {}
+    for ts in stamps:
+        senders.setdefault(received_from(group, ts) or RECIPIENT, []).append(ts)
+    calls = [("sendReceipt", {"recipient": who, "targetTimestamp": ts, "type": "read"}) for who, ts in senders.items()]
+    for method, params in calls + [("sendTyping", {"groupId": group})]:
         try:
             call(method, params)
         except SystemExit:

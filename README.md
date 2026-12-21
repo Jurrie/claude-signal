@@ -119,6 +119,12 @@ From the phone, the group itself works as a switch:
 - If you take admin rights from the bot and limit editing the group to admins, mirroring goes
   on; Claude just can't rename the group or mark it ✅ when you stop.
 
+You can add other people to a session's group. Admins of the group count as you: Claude takes
+their instructions like yours, so make someone admin only if you'd trust them at your terminal.
+Keep in mind that in Signal any admin can make others admin too. Other members can talk with
+Claude, but it only reads and answers them, and takes no instructions from them. If any admin
+kicks the bot, mirroring stops; others leaving changes nothing.
+
 Groups clean up after themselves. When Claude Code deletes an old session (after
 `cleanupPeriodDays`, 30 days by default), that session can't be resumed, so the next
 `/signal:start` makes the bot leave its group and drops it from `/signal:list`. The group and its
