@@ -7,7 +7,14 @@ Personal settings live in ~/.config/claude-signal/config.json (see the README).
   sig.py start [NAME]          start the daemon; create this session's group if it has none
   sig.py stop                  mark this session's group finished (✅ in its name); daemon keeps running
   sig.py poll [--multi]        send a poll: question on the first stdin line, one option per
-                               further line; single choice unless --multi
+                               further line; single choice unless --multi. Votes on a --multi
+                               poll are held until the voter sends a text or a 👍/✅-like
+                               reaction on the poll, then come with it
+  sig.py poll-close [TS] [--answer TEXT]
+                               close this session's open polls (or the one sent at TS): no more
+                               votes; held votes on them are dropped. --answer first replies to
+                               the poll (the latest open one without TS) with an answer given
+                               outside it, e.g. in the terminal
   sig.py rename NAME           rename this session's group (max 30 chars)
   sig.py list                  list all session groups: live or finished
   sig.py table [WIDTH]         turn a markdown or tab-separated table (stdin) into text for
@@ -26,6 +33,13 @@ Personal settings live in ~/.config/claude-signal/config.json (see the README).
   sig.py send --preview ...    same, with a link preview card for the first URL in the text
                                (fetched here; sent without one if the page gives nothing)
   sig.py send --pin ...        same, and pin it (replacing this session's previous pin)
+  sig.py send --reply SNIPPET ...
+                               same, as a reply quoting the latest message (anyone's, also the
+                               bot's own) whose text contains SNIPPET
+  sig.py edit [--plain] [SNIPPET]
+                               replace the text of one of the bot's own messages (the latest
+                               one containing SNIPPET, else the last one sent) with stdin;
+                               Signal shows it as edited
   sig.py unpin                 unpin this session's pinned message
   sig.py status [--plain]      edit the status message to the text on stdin (a new one after
                                10 edits or 23 hours, Signal's limit)
@@ -475,14 +489,15 @@ def sent_log(group):
     return os.path.join(spool_dir(group), "sent.jsonl")
 
 
-def record_sent(group, result, text):
-    """Remember what was sent at which timestamp, so reactions and quotes can name the message."""
+def record_sent(group, result, text, quote=None):
+    """Remember what was sent at which timestamp, so reactions and quotes can name the message
+    (and an edit can keep the quote it was sent with)."""
     ts = (result or {}).get("timestamp")
     if not ts:
         return
     os.makedirs(spool_dir(group), exist_ok=True)
     with open(sent_log(group), "a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"ts": ts, "text": text}) + "\n")
+        fh.write(json.dumps({"ts": ts, "text": text, **({"quote": quote} if quote else {})}) + "\n")
 
 
 def sent_text(group, ts):
@@ -594,8 +609,80 @@ def poll(lines, multi):
     if ts:
         os.makedirs(spool_dir(group), exist_ok=True)
         with open(sent_log(group), "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ts": ts, "text": "📊 " + q, "poll": {"question": q, "options": opts}}) + "\n")
-    print("poll sent")
+            fh.write(json.dumps({"ts": ts, "text": "📊 " + q,
+                                 "poll": {"question": q, "options": opts, "multi": multi}}) + "\n")
+        with state_txn() as state:
+            state[session_id()].setdefault("polls", []).append(ts)
+    print(f"poll sent (timestamp {ts})")
+    if multi:       # ticks are held until a text or a 👍 on the poll: ask for one
+        send("Tick everything that applies, then send me a message or 👍 the poll when you're done.")
+
+
+def held_dir(group):
+    return os.path.join(spool_dir(group), "held")
+
+
+def hold_vote(group, poll_ts, voter, line):
+    """Keep the latest vote of one voter on a multiple-choice poll, without waking the listener."""
+    os.makedirs(held_dir(group), exist_ok=True)
+    path = os.path.join(held_dir(group), f"{poll_ts}-{voter}.txt")
+    with open(path + ".tmp", "w", encoding="utf-8") as fh:
+        fh.write(line)
+    os.replace(path + ".tmp", path)
+
+
+DONE_REACTIONS = {"👍", "👌", "✅", "✔", "☑", "🆗"}    # on a poll: "I'm done voting"
+
+
+def is_done_reaction(emoji):
+    """A positive 'done' emoji, with any skin tone or variation selector."""
+    return re.sub("[\U0001F3FB-\U0001F3FF\uFE0F]", "", emoji or "") in DONE_REACTIONS
+
+
+def release_votes(group, voter, poll_ts="*"):
+    """The voter sent a text (or a 'done' reaction on the poll): their held votes come out now,
+    oldest poll first."""
+    out = []
+    for p in sorted(glob.glob(os.path.join(held_dir(group), f"{poll_ts}-{voter}.txt"))):
+        with contextlib.suppress(OSError):
+            with open(p, encoding="utf-8") as fh:
+                out.append(fh.read())
+            os.unlink(p)
+    return out
+
+
+def poll_close(ts=None, answer=None):
+    """Close this session's open polls (or one): Signal shows them ended, nobody can vote. With an
+    answer (given outside the poll), first reply to the poll with it, so the phone shows it there;
+    without TS that is the latest open poll."""
+    group = my_group()
+    with state_txn() as state:
+        entry = state[session_id()]
+        open_polls = entry.get("polls", [])
+        targets = [ts] if ts else open_polls[-1:] if answer else list(open_polls)
+        for t in targets:
+            if answer:
+                q = (sent_poll(group, t) or {}).get("question") or ""
+                text = f"🗳️ Answered outside the poll: {answer}"
+                try:
+                    quote = {"quoteTimestamp": t, "quoteAuthor": own_aci(), "quoteMessage": q}
+                    res = call("send", {"groupId": group, "message": text, **quote})
+                    record_sent(group, res, text, quote)
+                except SystemExit as e:
+                    print(f"could not send the answer: {e}", file=sys.stderr)
+            try:
+                call("sendPollTerminate", {"groupId": group, "pollTimestamp": t})
+            except SystemExit as e:
+                print(f"could not close the poll sent at {t}: {e}", file=sys.stderr)
+                continue
+            for p in glob.glob(os.path.join(held_dir(group), f"{t}-*.txt")):
+                with contextlib.suppress(OSError):
+                    os.unlink(p)
+            if t in open_polls:
+                open_polls.remove(t)
+            print(f'closed: "{short((sent_poll(group, t) or {}).get("question") or str(t))}"')
+        if not targets:
+            print("no open polls")
 
 
 def spool(env, groups):
@@ -621,14 +708,23 @@ def spool(env, groups):
             lines.append(f"[attachment not downloaded ({desc})]")
     for k in sorted(dm):
         if "poll" in k.lower() and dm[k]:
-            lines.append(poll_line(gid, k, dm[k]))
+            line, d = poll_line(gid, k, dm[k]), dm[k]
+            pts = (d.get("targetSentTimestamp") or d.get("pollTimestamp") or d.get("timestamp")) if isinstance(d, dict) else None
+            if pts and (sent_poll(gid, pts) or {}).get("multi"):
+                hold_vote(gid, pts, source, line)       # comes out with this voter's next text
+            else:
+                lines.append(line)
         elif re.fullmatch(r"(un)?pin\w*", k, re.I) and dm[k]:   # not groupInfo (grou-pIn-fo)
             lines.append(pin_line(gid, k, dm[k], source))
     r = dm.get("reaction")
     if r:
         verb = "removed reaction" if r.get("isRemove") else "reaction"
         what = message_ref(gid, r.get("targetAuthorUuid"), r.get("targetSentTimestamp"), source)
+        if not r.get("isRemove") and is_done_reaction(r.get("emoji")) and r.get("targetSentTimestamp"):
+            lines += release_votes(gid, source, r["targetSentTimestamp"])    # done voting on this poll
         lines.append(f"[{verb} {r.get('emoji')} to {what}]")
+    if dm.get("message"):
+        lines = release_votes(gid, source) + lines
     info = dm.get("groupInfo") or {}
     if not lines and info.get("type") == "UPDATE":
         # only an admin can remove the bot, so any removal stops; leaving only counts from the user
@@ -857,9 +953,48 @@ def with_mention(text, styles):
     return MENTION_MARK + " " + text, moved, [f"0:1:{RECIPIENT}"]
 
 
-def send(raw, files=(), plain=False, status=False, edit_ts=None, mention=False, preview=False):
-    """Send (or, with edit_ts, edit) a message in this session's group; return its timestamp."""
+def find_quote(group, snippet, own_only=False):
+    """The message in this group, received or sent, that best matches snippet (case and spacing
+    ignored): one that is the snippet, else one that starts with it (after a leading emoji like
+    📊), else one that contains it; a tie goes to their messages over the bot's own (which may
+    repeat their words), then to the latest. Its quote fields, or None."""
+    def norm(s):
+        return " ".join(s.split()).lower()
+    want, best = norm(snippet), None
+    sources = [(sent_log(group), True)]
+    if not own_only:
+        sources.insert(0, (os.path.join(spool_dir(group), "received.jsonl"), False))
+    for path, own in sources:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    e = json.loads(line)
+                    if own_only and "poll" in e:
+                        continue            # a poll can't be edited
+                    text = norm(e.get("text") or "")
+                    bare = re.sub(r"^[^\w`\"'(]+", "", text)
+                    rank = 3 if want in (text, bare) else 2 if bare.startswith(want) else 1 if want in text else 0
+                    if rank and (not best or (rank, not own, e["ts"]) > (best[2], not best[1], best[0]["ts"])):
+                        best = (e, own, rank)
+        except FileNotFoundError:
+            pass
+    if not best:
+        return None
+    e, own, _ = best
+    return {"quoteTimestamp": e["ts"], "quoteAuthor": own_aci() if own else e.get("from") or RECIPIENT,
+            "quoteMessage": e["text"]}
+
+
+def send(raw, files=(), plain=False, status=False, edit_ts=None, mention=False, preview=False, reply=None,
+         quote=None):
+    """Send (or, with edit_ts, edit) a message in this session's group; return its timestamp.
+    reply: quote the latest message whose text contains this snippet."""
     group = my_group()
+    quote = find_quote(group, reply) if reply else quote
+    if reply and not quote:
+        sys.exit(f'not sent: no message in this group contains "{reply}"; give a snippet of its text')
+    if quote and reply:
+        print(f'quoting: "{short(quote["quoteMessage"])}"')
     text, styles = (raw, []) if plain else from_markdown(raw)
     mentions = []
     if mention:
@@ -875,9 +1010,11 @@ def send(raw, files=(), plain=False, status=False, edit_ts=None, mention=False, 
         params.update(link_preview(text))
     if edit_ts:
         params["editTimestamp"] = edit_ts
+    if quote:
+        params.update(quote)
     res = call("send", params) or {}
     ts = edit_ts or res.get("timestamp")
-    record_sent(group, {"timestamp": ts}, text)
+    record_sent(group, {"timestamp": ts}, text, quote)
     if status and ts:
         with state_txn() as state:
             state[session_id()]["status"] = {"ts": ts, "edits": 0, "sent": time.time()}
@@ -887,6 +1024,44 @@ def send(raw, files=(), plain=False, status=False, edit_ts=None, mention=False, 
     else:
         print("edited" if edit_ts else "sent")
     return ts
+
+
+def edit(raw, snippet=None, plain=False):
+    """Correct one of the bot's own messages in place: the one matching snippet, else the last
+    one sent. Signal marks it edited and keeps the earlier version viewable."""
+    group = my_group()
+    if snippet:
+        q = find_quote(group, snippet, own_only=True)
+        if not q:
+            sys.exit(f'not edited: none of your messages contains "{snippet}"')
+        ts, old = q["quoteTimestamp"], q["quoteMessage"]
+    else:
+        last = None
+        try:
+            with open(sent_log(group), encoding="utf-8") as fh:
+                for line in fh:
+                    e = json.loads(line)
+                    if "poll" not in e and (not last or e["ts"] >= last["ts"]):
+                        last = e
+        except FileNotFoundError:
+            pass
+        if not last:
+            sys.exit("not edited: you sent nothing in this group yet")
+        ts, old = last["ts"], last["text"]
+    print(f'editing: "{short(old)}"')
+    send(raw, plain=plain, edit_ts=ts, quote=sent_quote(group, ts))
+
+
+def sent_quote(group, ts):
+    """The quote a message of ours was sent with (the latest record of it), or None."""
+    found = None
+    with contextlib.suppress(FileNotFoundError):
+        with open(sent_log(group), encoding="utf-8") as fh:
+            for line in fh:
+                e = json.loads(line)
+                if e["ts"] == ts:
+                    found = e.get("quote")
+    return found
 
 
 def status_update(raw, plain=False):
@@ -943,11 +1118,19 @@ def main():
     elif cmd == "shutdown":
         subprocess.run(["pkill", "-f", f"signal-cli daemon --socket {SOCK}"])
     elif cmd == "send":
+        reply = None
+        if "--reply" in args:
+            i = args.index("--reply")
+            reply = args[i + 1] if i + 1 < len(args) else sys.exit("--reply needs a snippet of the message's text")
+            del args[i:i + 2]
         ts = send(sys.stdin.read().strip(), [a for a in args if not a.startswith("-")],
                   plain="--plain" in args, status="--status" in args, mention="--mention" in args,
-                  preview="--preview" in args)
+                  preview="--preview" in args, reply=reply)
         if "--pin" in args and ts:
             pin(ts)
+    elif cmd == "edit":
+        edit(sys.stdin.read().strip(), " ".join(a for a in args if a != "--plain") or None,
+             plain="--plain" in args)
     elif cmd == "unpin":
         unpin()
     elif cmd == "status":
@@ -980,6 +1163,10 @@ def main():
         finish(args[0], "🔚 The terminal session has ended.")
     elif cmd == "poll":
         poll(sys.stdin.read().splitlines(), "--multi" in args)
+    elif cmd == "poll-close":
+        answer = " ".join(args[args.index("--answer") + 1:]) if "--answer" in args else None
+        num = [a for a in args[:args.index("--answer")] if "--answer" in args] if answer else args
+        poll_close(int(num[0]) if num else None, answer)
     elif cmd == "rename":
         rename(" ".join(args))
     elif cmd == "list":
